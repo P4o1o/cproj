@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+
+CPROJ_VERSION="0.1.0"
+CPROJ_HOME="${HOME}/.cproj"
+
+error() { echo "$1" >&2; exit "$2"; }
+
+usage() {
+    cat <<EOF
+Usage: cproj [options] <project-name> [<path>]
+
+Create a minimal C project with optional build system templates.
+
+Options:
+  -h, --help                     Show this help
+  -v, --version                  Show version
+  -l, --list [system...]         List available templates (both if no arg)
+  -m, --make[=name]              Use Makefile template (default: 'base')
+  -c, --cmake[=name]             Use CMake template (default: 'base')
+  -t, --template=name            Use same template for both Makefile and CMake
+
+If no build system is requested, both Makefile and CMake are generated
+using the 'base' template.
+Templates are stored in:
+  ${CPROJ_HOME}/Makefile/<name>.template
+  ${CPROJ_HOME}/CMake/<name>.template
+
+exit codes:
+  0   ok
+  64  usage error
+  65  invalid name/data
+  66  missing or unreadable input
+  73  could not create file/dir/symlink
+  74  I/O error
+EOF
+}
+
+version() { echo "cproj v${CPROJ_VERSION}"; exit 0; }
+
+list() {
+    local supported_build_sys templ_model counter templ_base
+    [[ -d $CPROJ_HOME && -d $CPROJ_HOME/templates ]] || exit "You must first install cproj with 'cproj --init'" 64
+    for supported_build_sys in $CPROJ_HOME/templates/*.d; do
+        echo "${supported_build_sys%.d} templates:"
+        counter=1
+        for templ_model in $CPROJ_HOME/templates/$supported_build_sys/*.template; do
+            templ_base="${templ_model##*/}"
+            printf "\t%d:  %s\n" $counter "${templ_base%.template}"
+            ((counter++))
+        done
+        ((counter == 1)) && printf"\tNone"
+    done
+}
+
+install() {
+    mkdir -p "$CPROJ_HOME" || error "Can't create the template directory $CPROJ_HOME" 73 ;
+    mkdir -p "$CPROJ_HOME/templates" || error "Can't create the template directory $CPROJ_HOME/templates" 73 ;
+    mkdir -p "$CPROJ_HOME/templates/Makefile.d" || error "Can't create the template directory $CPROJ_HOME/templates/Makefile.d" 73 ;
+    mkdir -p "$CPROJ_HOME/templates/CMakeLists.txt.d" || error "Can't create the template directory $CPROJ_HOME/templates/CMakeLists.txt.d" 73 ;
+    cat > "$CPROJ_HOME/templates/Makefile.d/base.template" <<'EOF' || error "Failed writing base template for Makefile" 74
+NAME := __EXECUTABLE__
+
+CC ?= cc
+CFLAGS := -Wall -Wextra -Wpedantic -std=c99 -Iinclude
+LDFLAGS :=
+PRODFLAG := -O3
+DBFLAG := -g3 -O0 -DDEBUG
+
+SRC_DIR := src
+INC_DIR := include
+BIN_DIR := bin
+
+TARGET := $(NAME)
+
+SRCS := $(wildcard $(SRC_DIR)/*.c)
+OBJS := $(patsubst $(SRC_DIR)/%.c,$(BIN_DIR)/%.o,$(SRCS))
+ASMS := $(patsubst $(SRC_DIR)/%.c,%.s,$(SRCS))
+
+all: prod
+
+prod: BUILD_FLAGS := $(PRODFLAG)
+prod: $(TARGET)
+
+debug: BUILD_FLAGS := $(DBFLAG)
+debug: $(TARGET)
+
+$(TARGET): $(OBJS)
+	$(CC) $(OBJS) -o $@ $(LDFLAGS)
+
+$(BIN_DIR)/%.o: $(SRC_DIR)/%.c | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(BUILD_FLAGS) -c $< -o $@
+
+asm: BUILD_FLAGS := $(PRODFLAG)
+asm: $(ASMS)
+
+%.s: $(SRC_DIR)/%.c
+	$(CC) $(CFLAGS) $(BUILD_FLAGS) -S $< -o $@
+
+$(BIN_DIR):
+	mkdir -p $(BIN_DIR)
+
+run: prod
+	./$(TARGET)
+
+clean:
+	rm -rf $(BIN_DIR)
+	rm -f $(ASMS)
+	rm -f $(TARGET)
+
+clean-bin:
+	rm -rf $(BIN_DIR)
+	rm -f $(ASMS)
+
+re: clean all
+
+.PHONY: all prod debug asm run clean clean-bin re
+
+EOF
+    cat > "$CPROJ_HOME/templates/CMakeLists.txt.d/base.template" <<'EOF' || error "Failed  base template for Makefile base template for CMakeLists.txt" 74
+cmake_minimum_required(VERSION 3.20)
+
+set(NAME __EXECUTABLE__)
+
+project(${NAME} C)
+
+set(CFLAGS -Wall -Wextra -Wpedantic -std=c99 -Iinclude)
+set(LDFLAGS)
+set(PRODFLAG -O3)
+set(DBFLAG -g3 -O0 -DDEBUG)
+
+set(SRC_DIR ${CMAKE_SOURCE_DIR}/src)
+set(INC_DIR ${CMAKE_SOURCE_DIR}/include)
+set(BIN_DIR ${CMAKE_SOURCE_DIR}/bin)
+
+set(TARGET ${CMAKE_SOURCE_DIR}/${NAME})
+
+file(GLOB SRCS CONFIGURE_DEPENDS ${SRC_DIR}/*.c)
+
+set(OBJS)
+set(ASMS)
+
+foreach(SRC ${SRCS})
+	get_filename_component(BASE ${SRC} NAME_WE)
+	list(APPEND OBJS ${BIN_DIR}/${BASE}.o)
+	list(APPEND ASMS ${CMAKE_SOURCE_DIR}/${BASE}.s)
+endforeach()
+
+add_custom_target(prod ALL
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${BIN_DIR}
+)
+
+foreach(SRC ${SRCS})
+	get_filename_component(BASE ${SRC} NAME_WE)
+
+	add_custom_command(
+		TARGET prod
+		POST_BUILD
+		COMMAND ${CMAKE_C_COMPILER} ${CFLAGS} ${PRODFLAG} -c ${SRC} -o ${BIN_DIR}/${BASE}.o
+		VERBATIM
+		COMMAND_EXPAND_LISTS
+	)
+endforeach()
+
+add_custom_command(
+	TARGET prod
+	POST_BUILD
+	COMMAND ${CMAKE_C_COMPILER} ${OBJS} -o ${TARGET} ${LDFLAGS}
+	VERBATIM
+	COMMAND_EXPAND_LISTS
+)
+
+add_custom_target(debug
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${BIN_DIR}
+)
+
+foreach(SRC ${SRCS})
+	get_filename_component(BASE ${SRC} NAME_WE)
+
+	add_custom_command(
+		TARGET debug
+		POST_BUILD
+		COMMAND ${CMAKE_C_COMPILER} ${CFLAGS} ${DBFLAG} -c ${SRC} -o ${BIN_DIR}/${BASE}.o
+		VERBATIM
+		COMMAND_EXPAND_LISTS
+	)
+endforeach()
+
+add_custom_command(
+	TARGET debug
+	POST_BUILD
+	COMMAND ${CMAKE_C_COMPILER} ${OBJS} -o ${TARGET} ${LDFLAGS}
+	VERBATIM
+	COMMAND_EXPAND_LISTS
+)
+
+add_custom_target(asm)
+
+foreach(SRC ${SRCS})
+	get_filename_component(BASE ${SRC} NAME_WE)
+
+	add_custom_command(
+		TARGET asm
+		POST_BUILD
+		COMMAND ${CMAKE_C_COMPILER} ${CFLAGS} ${PRODFLAG} -S ${SRC} -o ${CMAKE_SOURCE_DIR}/${BASE}.s
+		VERBATIM
+		COMMAND_EXPAND_LISTS
+	)
+endforeach()
+
+add_custom_target(run
+	COMMAND ${TARGET}
+	DEPENDS prod
+	WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+
+add_custom_target(clean-bin
+	COMMAND ${CMAKE_COMMAND} -E rm -rf ${BIN_DIR}
+	COMMAND ${CMAKE_COMMAND} -E rm -f ${ASMS}
+	VERBATIM
+	COMMAND_EXPAND_LISTS
+)
+
+set_directory_properties(PROPERTIES
+	ADDITIONAL_CLEAN_FILES "${BIN_DIR};${TARGET};${ASMS}"
+)
+
+EOF
+}
+
+declare -A build_systems
+project_name=
+project_path=.
+
+[[ $# -eq 0 ]] && usage
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -v|--version)
+            version
+            exit 0
+            ;;
+        -l|--list) 
+            list
+            exit 0
+            ;;
+        --make|-m)
+            build_systems['Makefile']=base
+            ;;
+        --cmake|-c)
+            build_systems['CMakeLists.txt']=base
+            ;;
+        --all|-a)
+            build_systems['Makefile']=base
+            build_systems['CMakeLists.txt']=base
+            ;;
+        --make=*|-m=*)
+            build_systems['Makefile']="${1#*=}"
+            ;;
+        --cmake=*|-c=*)
+            build_systems['CMakeLists.txt']="${1#*=}"
+            ;;
+        --all=*|-a=*) 
+            template=${1#*=}
+            build_systems['Makefile']=$template
+            build_systems['CMakeLists.txt']=$template
+            ;;
+        --install)
+            install
+            exit 0
+            ;;
+        -*)
+            error "Unknown option: $1" 64 ;;
+        *)
+            project_name=$1
+            if (($# > 1)); then
+                if [[ ! -e $2 ]]; then
+                    error "Directory '$2' does not exist" 65
+                elif [[ ! -d $2 ]]; then
+                    error "'$2' is not a directory" 64
+                fi
+                project_path=$2
+            fi
+            break
+            ;;
+    esac
+    shift
+done
+
+[[ -d $CPROJ_HOME && -d $CPROJ_HOME/templates ]] || error "You must first install cproj with 'cproj --init'" 64
+
+[[ -n "${project_name:-}" ]] || error "Missing project name. Use -h for help." 64
+
+# Create project directories
+mkdir -p "${project_path}/src" "${project_path}/include" || error "Cannot create src/ and include/ inside '${project_path}'" 73
+
+for system in "${!build_systems[@]}" ; do
+    template_name=${build_systems["$system"]}
+    builder_src="$CPROJ_HOME/templates/$system.d/$template_name.template"
+
+    [[ -f "$builder_src" ]] || error "Template '${template_name}' for ${system} not found: ${builder_src}" 65
+    sed "s/__EXECUTABLE__/${project_name}/g" "$builder_src" > "$project_path/$system" || error "Failed to set executable name in ${dest}" 74
+done
+
+# .gitignore
+cat > "${project_path}/.gitignore" <<EOF || error "Failed writing .gitignore" 74
+bin
+${project_name}
+asm
+EOF
+
+# src/main.c
+cat > "${project_path}/src/main.c" <<EOF || error "Failed writing src/main.c" 74
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char *argv[]) {
+    return 0;
+}
+EOF
+
+echo "Project '${project_name}' created successfully in '${project_path}'."
